@@ -1,25 +1,27 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::toml::{TomlValue, parse_document, serialize_string};
 use crate::error::InjectResult;
 
 pub const CLIENT_CONFIG_NAME: &str = "ClientConfig.toml";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct ClientConfig {
     pub logLevel: String,
     pub debugOutput: bool,
     pub attachConsole: bool,
     pub notifications: bool,
     pub saveOnExit: bool,
-    pub webPort: u16,
-    pub autoOpenBrowser: bool,
     pub dllPath: String,
     pub targetDirectories: Vec<String>,
     pub windowTitleFilter: String,
     pub refreshIntervalSeconds: u64,
     pub keyBindings: BTreeMap<String, i64>,
+    #[serde(skip)]
     dirty: bool,
 }
 
@@ -31,8 +33,6 @@ impl Default for ClientConfig {
             attachConsole: false,
             notifications: true,
             saveOnExit: true,
-            webPort: 23119,
-            autoOpenBrowser: true,
             dllPath: String::new(),
             targetDirectories: default_target_directories(),
             windowTitleFilter: String::new(),
@@ -73,17 +73,6 @@ impl ClientConfig {
                     config.notifications = value.as_bool().unwrap_or(config.notifications);
                 }
                 "saveOnExit" => config.saveOnExit = value.as_bool().unwrap_or(config.saveOnExit),
-                "webPort" => {
-                    if let Some(port) = value.as_int() {
-                        if port > 0 && port <= u16::MAX as i64 {
-                            config.webPort = port as u16;
-                        }
-                    }
-                }
-                "autoOpenBrowser" => {
-                    config.autoOpenBrowser =
-                        value.as_bool().unwrap_or(config.autoOpenBrowser);
-                }
                 "dllPath" => {
                     if let TomlValue::Str(text) = value {
                         config.dllPath = text;
@@ -146,11 +135,6 @@ impl ClientConfig {
         output.push_str(&format!("attachConsole = {}\n", self.attachConsole));
         output.push_str(&format!("notifications = {}\n", self.notifications));
         output.push_str(&format!("saveOnExit = {}\n", self.saveOnExit));
-        output.push_str(&format!("webPort = {}\n", self.webPort));
-        output.push_str(&format!(
-            "autoOpenBrowser = {}\n",
-            self.autoOpenBrowser
-        ));
         output.push_str(&format!("dllPath = {}\n", serialize_string(&self.dllPath)));
         output.push_str(&format!(
             "windowTitleFilter = {}\n",

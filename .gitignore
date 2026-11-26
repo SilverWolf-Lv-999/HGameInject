@@ -2,3 +2,5 @@
 examples/
 target/
 tests/
+ui/**/bin/
+ui/**/obj/

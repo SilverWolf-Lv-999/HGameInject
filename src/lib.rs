@@ -11,8 +11,8 @@ pub mod inject_log;
 pub mod modules;
 pub mod platform;
 pub mod protocol;
+pub mod service;
 pub mod utility;
-pub mod web;
 
 use std::ffi::c_void;
 use std::sync::OnceLock;

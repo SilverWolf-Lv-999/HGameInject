@@ -1,0 +1,13 @@
+[package]
+name = "hgameinject-configurator"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "HGameInjectConfigurator"
+path = "src/main.rs"
+
+[dependencies]
+hgameinject = { package = "HGameInject", path = "../.." }
+naui = { version = "0.20.1", features = ["self-contained"] }
+serde_json = "1.0.152"
