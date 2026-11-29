@@ -194,7 +194,7 @@ impl ClientConfig {
 }
 
 pub fn default_target_directories() -> Vec<String> {
-    vec!["D:/games/other".to_owned()]
+    Vec::new()
 }
 
 pub fn config_directory() -> PathBuf {

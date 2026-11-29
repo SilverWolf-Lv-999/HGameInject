@@ -8,6 +8,12 @@ use crate::platform::runtime::{MONO_MODULES, module_handle};
 
 type MonoGetRootDomain = unsafe extern "system" fn() -> usize;
 type MonoThreadAttach = unsafe extern "system" fn(usize) -> usize;
+type MonoDomainGetAssemblies = unsafe extern "system" fn(usize, *mut usize) -> *const usize;
+type MonoDomainAssemblyOpen = unsafe extern "system" fn(usize, *const c_char) -> usize;
+type MonoAssemblyForeach =
+    unsafe extern "system" fn(unsafe extern "system" fn(usize, usize), usize);
+type MonoAssemblyGetImage = unsafe extern "system" fn(usize) -> usize;
+type MonoImageGetName = unsafe extern "system" fn(usize) -> *const c_char;
 type MonoImageLoaded = unsafe extern "system" fn(*const c_char) -> usize;
 type MonoClassFromName = unsafe extern "system" fn(usize, *const c_char, *const c_char) -> usize;
 type MonoClassGetFieldFromName = unsafe extern "system" fn(usize, *const c_char) -> usize;
@@ -30,6 +36,28 @@ pub struct MonoField {
     pub offset: u32,
 }
 
+#[derive(Clone, Copy)]
+pub struct MethodHandler {
+    address: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct VarHandler {
+    offset: u32,
+}
+
+impl MethodHandler {
+    pub const fn address(self) -> usize {
+        self.address
+    }
+}
+
+impl VarHandler {
+    pub const fn offset(self) -> u32 {
+        self.offset
+    }
+}
+
 impl MonoField {
     pub fn new(handle: usize, offset: u32) -> MonoField {
         MonoField { handle, offset }
@@ -39,6 +67,11 @@ impl MonoField {
 pub struct MonoHandler {
     domain: usize,
     threadAttach: MonoThreadAttach,
+    domainGetAssemblies: Option<MonoDomainGetAssemblies>,
+    domainAssemblyOpen: Option<MonoDomainAssemblyOpen>,
+    assemblyForeach: Option<MonoAssemblyForeach>,
+    assemblyGetImage: Option<MonoAssemblyGetImage>,
+    imageGetName: Option<MonoImageGetName>,
     imageLoaded: MonoImageLoaded,
     classFromName: MonoClassFromName,
     classGetFieldFromName: MonoClassGetFieldFromName,
@@ -69,6 +102,31 @@ impl MonoHandler {
         Ok(MonoHandler {
             domain,
             threadAttach: unsafe { std::mem::transmute(resolve(module, "mono_thread_attach")?) },
+            domainGetAssemblies: unsafe {
+                resolve(module, "mono_domain_get_assemblies")
+                    .ok()
+                    .map(|address| std::mem::transmute(address))
+            },
+            domainAssemblyOpen: unsafe {
+                resolve(module, "mono_domain_assembly_open")
+                    .ok()
+                    .map(|address| std::mem::transmute(address))
+            },
+            assemblyForeach: unsafe {
+                resolve(module, "mono_assembly_foreach")
+                    .ok()
+                    .map(|address| std::mem::transmute(address))
+            },
+            assemblyGetImage: unsafe {
+                resolve(module, "mono_assembly_get_image")
+                    .ok()
+                    .map(|address| std::mem::transmute(address))
+            },
+            imageGetName: unsafe {
+                resolve(module, "mono_image_get_name")
+                    .ok()
+                    .map(|address| std::mem::transmute(address))
+            },
             imageLoaded: unsafe { std::mem::transmute(resolve(module, "mono_image_loaded")?) },
             classFromName: unsafe { std::mem::transmute(resolve(module, "mono_class_from_name")?) },
             classGetFieldFromName: unsafe {
@@ -77,9 +135,7 @@ impl MonoHandler {
             classGetMethodFromName: unsafe {
                 std::mem::transmute(resolve(module, "mono_class_get_method_from_name")?)
             },
-            compileMethod: unsafe {
-                std::mem::transmute(resolve(module, "mono_compile_method")?)
-            },
+            compileMethod: unsafe { std::mem::transmute(resolve(module, "mono_compile_method")?) },
             fieldGetOffset: unsafe {
                 std::mem::transmute(resolve(module, "mono_field_get_offset")?)
             },
@@ -104,7 +160,73 @@ impl MonoHandler {
     pub fn image(&self, name: &str) -> Option<usize> {
         let name = CString::new(name).ok()?;
         let image = unsafe { (self.imageLoaded)(name.as_ptr()) };
-        (image != 0).then_some(image)
+        if image != 0 {
+            return Some(image);
+        }
+        let requested = name.to_string_lossy();
+        let wanted = requested.trim_end_matches(".dll");
+        let assemblyGetImage = self.assemblyGetImage?;
+        let imageGetName = self.imageGetName?;
+        if let Some(domainAssemblyOpen) = self.domainAssemblyOpen {
+            let assembly = unsafe { domainAssemblyOpen(self.domain, name.as_ptr()) };
+            if assembly != 0 {
+                let image = unsafe { assemblyGetImage(assembly) };
+                if image != 0 {
+                    return Some(image);
+                }
+            }
+            let wantedName = CString::new(wanted).ok()?;
+            let assembly = unsafe { domainAssemblyOpen(self.domain, wantedName.as_ptr()) };
+            if assembly != 0 {
+                let image = unsafe { assemblyGetImage(assembly) };
+                if image != 0 {
+                    return Some(image);
+                }
+            }
+        }
+        if let Some(assemblyForeach) = self.assemblyForeach {
+            let wantedName = CString::new(wanted).ok()?;
+            let mut search = ImageSearch {
+                wanted: &wantedName,
+                assemblyGetImage,
+                imageGetName,
+                found: 0,
+            };
+            unsafe {
+                assemblyForeach(
+                    findImage as unsafe extern "system" fn(usize, usize),
+                    &mut search as *mut ImageSearch<'_> as usize,
+                );
+            }
+            if search.found != 0 {
+                return Some(search.found);
+            }
+        }
+        let domainGetAssemblies = self.domainGetAssemblies?;
+        let mut count = 0usize;
+        let assemblies = unsafe { domainGetAssemblies(self.domain, &mut count as *mut usize) };
+        if assemblies.is_null() {
+            return None;
+        }
+        for index in 0..count {
+            let assembly = unsafe { *assemblies.add(index) };
+            if assembly == 0 {
+                continue;
+            }
+            let image = unsafe { assemblyGetImage(assembly) };
+            if image == 0 {
+                continue;
+            }
+            let pointer = unsafe { imageGetName(image) };
+            if pointer.is_null() {
+                continue;
+            }
+            let text = unsafe { CStr::from_ptr(pointer) }.to_string_lossy();
+            if text.trim_end_matches(".dll") == wanted {
+                return Some(image);
+            }
+        }
+        None
     }
 
     pub fn class(&self, image: usize, namespace: &str, name: &str) -> Option<usize> {
@@ -139,6 +261,22 @@ impl MonoHandler {
         let method = self.method(class, name, parameters)?;
         let code = unsafe { (self.compileMethod)(method) };
         (code != 0).then_some(code)
+    }
+
+    pub fn compiledHandler(
+        &self,
+        class: usize,
+        name: &str,
+        parameters: i32,
+    ) -> Option<MethodHandler> {
+        self.compiled(class, name, parameters)
+            .map(|address| MethodHandler { address })
+    }
+
+    pub fn fieldHandler(&self, class: usize, name: &str) -> Option<VarHandler> {
+        self.field(class, name).map(|field| VarHandler {
+            offset: field.offset,
+        })
     }
 
     pub fn staticObject(&self, field: &MonoField) -> usize {
@@ -215,6 +353,32 @@ impl MonoHandler {
     }
 }
 
+struct ImageSearch<'a> {
+    wanted: &'a CStr,
+    assemblyGetImage: MonoAssemblyGetImage,
+    imageGetName: MonoImageGetName,
+    found: usize,
+}
+
+unsafe extern "system" fn findImage(assembly: usize, userData: usize) {
+    let search = unsafe { &mut *(userData as *mut ImageSearch<'_>) };
+    if search.found != 0 || assembly == 0 {
+        return;
+    }
+    let image = unsafe { (search.assemblyGetImage)(assembly) };
+    if image == 0 {
+        return;
+    }
+    let pointer = unsafe { (search.imageGetName)(image) };
+    if pointer.is_null() {
+        return;
+    }
+    let name = unsafe { CStr::from_ptr(pointer) };
+    if name.to_string_lossy().trim_end_matches(".dll") == search.wanted.to_string_lossy() {
+        search.found = image;
+    }
+}
+
 fn resolve(module: HMODULE, name: &str) -> Result<usize, String> {
     let symbol = CString::new(name).map_err(|_| format!("{name} invalid"))?;
     let address = unsafe { GetProcAddress(module, symbol.as_ptr() as *const u8) };
@@ -223,4 +387,3 @@ fn resolve(module: HMODULE, name: &str) -> Result<usize, String> {
         None => Err(format!("{name} missing")),
     }
 }
-

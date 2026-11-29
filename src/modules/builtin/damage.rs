@@ -1,13 +1,15 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::RwLock;
 
+use crate::hooks::HookId;
 use crate::modules::bus::EventKind;
 use crate::modules::context::ModuleContext;
 use crate::modules::harness::Harness;
 use crate::modules::info::{ModuleCategory, ModuleInfo};
 use crate::modules::runtime::Module;
 use crate::modules::schema::ConfigSchema;
+use crate::platform::invector::InvectorHandler;
 use crate::platform::playmaker::{self, FsmVariable, PlayMakerHandler};
 use crate::utility::math::MathUtility;
 
@@ -20,16 +22,30 @@ const DEFAULT_NAMES: &str = "HP,Health,Life,Lives,Vital,Heart";
 const DEFAULT_MULTIPLIER: f64 = 2.0;
 const REFRESH_TICKS: u64 = 120;
 const SCHEMA: &[ConfigSchema] = &[
-    ConfigSchema::text("variableNames", "目标生命变量", DEFAULT_NAMES),
-    ConfigSchema::range("multiplier", "伤害倍率", DEFAULT_MULTIPLIER, 1.0, 100.0, 0.5),
-    ConfigSchema::toggle("sceneOnly", "仅场景对象", true),
+    ConfigSchema::text("variableNames", "PlayMaker生命变量", DEFAULT_NAMES),
+    ConfigSchema::range(
+        "multiplier",
+        "伤害倍率",
+        DEFAULT_MULTIPLIER,
+        1.0,
+        100.0,
+        0.5,
+    ),
+    ConfigSchema::toggle("sceneOnly", "PlayMaker仅场景对象", true),
 ];
+
+static DAMAGE_MULTIPLIER: AtomicU64 = AtomicU64::new(DEFAULT_MULTIPLIER.to_bits());
+static DAMAGE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DAMAGE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static DAMAGE_VALUE_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static DAMAGE_APPLIED_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static DAMAGE_HITS: AtomicU64 = AtomicU64::new(0);
 
 pub fn harness() -> Harness {
     Harness::new(
         ModuleInfo::new(
             NAME,
-            "按倍率放大玩家对目标造成的扣血，提高输出伤害",
+            "按倍率放大玩家对目标造成的最终伤害",
             ModuleCategory::Combat,
             0,
             FLAGS,
@@ -46,6 +62,7 @@ pub struct DamageBoostModule {
     multiplier: RwLock<f64>,
     sceneOnly: AtomicBool,
     hooked: AtomicBool,
+    invectorHook: RwLock<Option<HookId>>,
     ticks: AtomicU64,
     nextRefresh: AtomicU64,
     signature: RwLock<String>,
@@ -61,6 +78,7 @@ impl DamageBoostModule {
             multiplier: RwLock::new(DEFAULT_MULTIPLIER),
             sceneOnly: AtomicBool::new(true),
             hooked: AtomicBool::new(false),
+            invectorHook: RwLock::new(None),
             ticks: AtomicU64::new(0),
             nextRefresh: AtomicU64::new(0),
             signature: RwLock::new("init".to_owned()),
@@ -84,12 +102,32 @@ impl DamageBoostModule {
         } else {
             patterns
         };
-        *self.multiplier.write() = MathUtility::clamp(multiplier as f32, 1.0, 100.0) as f64;
+        let clamped = MathUtility::clamp(multiplier as f32, 1.0, 100.0) as f64;
+        *self.multiplier.write() = clamped;
+        DAMAGE_MULTIPLIER.store(clamped.to_bits(), Ordering::Release);
         self.sceneOnly.store(sceneOnly, Ordering::Release);
         *self.signature.write() = "reset".to_owned();
     }
 
     fn refresh(&self, context: &ModuleContext) {
+        if self.invectorHook.read().is_some() {
+            return;
+        }
+        if let Err(error) = self.installInvector(context) {
+            if crate::platform::host_runtime() == crate::platform::HostRuntime::Unknown {
+                if *self.signature.read() != error {
+                    *self.signature.write() = error.clone();
+                    if let Some(logger) = context.logger() {
+                        logger.warn(&format!("damage boost unavailable: {error}"));
+                    }
+                }
+                return;
+            }
+            self.refreshPlayMaker(context);
+        }
+    }
+
+    fn refreshPlayMaker(&self, context: &ModuleContext) {
         let mut handler = self.handler.write();
         if handler.is_none() {
             match PlayMakerHandler::create() {
@@ -123,7 +161,10 @@ impl DamageBoostModule {
             if sceneOnly && variable.isGlobal {
                 continue;
             }
-            if !patterns.iter().any(|pattern| name.contains(pattern.as_str())) {
+            if !patterns
+                .iter()
+                .any(|pattern| name.contains(pattern.as_str()))
+            {
                 continue;
             }
             selected.push(variable.clone());
@@ -162,6 +203,38 @@ impl DamageBoostModule {
         }
     }
 
+    fn installInvector(&self, context: &ModuleContext) -> Result<(), String> {
+        if self.invectorHook.read().is_some() {
+            return Ok(());
+        }
+        let handler = InvectorHandler::create()?;
+        let host = crate::bootstrap::host().ok_or_else(|| "host unavailable".to_owned())?;
+        let id = host
+            .hooks()
+            .write()
+            .install_raw(handler.modifyDamage().address(), damageHook as *const ())
+            .map_err(|error| format!("ModifyDamage hook failed: {error}"))?;
+        let trampoline = host.hooks().read().trampoline(id) as usize;
+        DAMAGE_VALUE_OFFSET.store(handler.damageValue().offset() as usize, Ordering::Release);
+        DAMAGE_APPLIED_OFFSET.store(
+            handler.vibeCoreDamageApplied().offset() as usize,
+            Ordering::Release,
+        );
+        DAMAGE_ORIGINAL.store(trampoline, Ordering::Release);
+        DAMAGE_HITS.store(0, Ordering::Release);
+        *self.invectorHook.write() = Some(id);
+        DAMAGE_ACTIVE.store(true, Ordering::Release);
+        if let Some(logger) = context.logger() {
+            logger.info(&format!(
+                "invector damage hook at {:#x}, multiplier {:.2}, damage offset {:#x}",
+                handler.modifyDamage().address(),
+                f64::from_bits(DAMAGE_MULTIPLIER.load(Ordering::Acquire)),
+                handler.damageValue().offset()
+            ));
+        }
+        Ok(())
+    }
+
     fn installHooks(&self, context: &ModuleContext, handler: &PlayMakerHandler) {
         if self.hooked.load(Ordering::Acquire) {
             return;
@@ -186,6 +259,15 @@ impl DamageBoostModule {
     }
 
     fn removeHooks(&self) {
+        DAMAGE_ACTIVE.store(false, Ordering::Release);
+        DAMAGE_ORIGINAL.store(0, Ordering::Release);
+        DAMAGE_VALUE_OFFSET.store(0, Ordering::Release);
+        DAMAGE_APPLIED_OFFSET.store(0, Ordering::Release);
+        if let Some(id) = self.invectorHook.write().take() {
+            if let Some(host) = crate::bootstrap::host() {
+                host.hooks().write().uninstall(id);
+            }
+        }
         playmaker::clearBoosts();
         if !self.hooked.swap(false, Ordering::AcqRel) {
             return;
@@ -215,6 +297,7 @@ impl Module for DamageBoostModule {
         self.ticks.store(0, Ordering::Release);
         self.nextRefresh.store(0, Ordering::Release);
         *self.handler.write() = None;
+        *self.invectorHook.write() = None;
         self.targets.write().clear();
         self.refresh(context);
     }
@@ -245,6 +328,14 @@ impl Module for DamageBoostModule {
             self.nextRefresh
                 .store(ticks + REFRESH_TICKS, Ordering::Release);
             self.refresh(context);
+            if self.invectorHook.read().is_some() {
+                if let Some(logger) = context.logger() {
+                    logger.debug(&format!(
+                        "damage boost hits={}",
+                        DAMAGE_HITS.load(Ordering::Relaxed)
+                    ));
+                }
+            }
         }
     }
 }
@@ -254,4 +345,40 @@ fn default_patterns() -> Vec<String> {
         .split(',')
         .map(|entry| entry.trim().to_ascii_lowercase())
         .collect()
+}
+
+unsafe extern "system" fn damageHook(instance: usize, damage: usize) {
+    let original = DAMAGE_ORIGINAL.load(Ordering::Acquire);
+    if original == 0 {
+        return;
+    }
+    let original: unsafe extern "system" fn(usize, usize) =
+        unsafe { std::mem::transmute(original) };
+    unsafe {
+        original(instance, damage);
+    }
+    if !DAMAGE_ACTIVE.load(Ordering::Acquire) || damage == 0 {
+        return;
+    }
+    let appliedOffset = DAMAGE_APPLIED_OFFSET.load(Ordering::Acquire);
+    if appliedOffset == 0 || unsafe { *((damage + appliedOffset) as *const u8) } == 0 {
+        return;
+    }
+    let valueOffset = DAMAGE_VALUE_OFFSET.load(Ordering::Acquire);
+    if valueOffset == 0 {
+        return;
+    }
+    let address = (damage + valueOffset) as *mut f32;
+    let value = unsafe { std::ptr::read(address) };
+    if value <= 0.0 || !value.is_finite() {
+        return;
+    }
+    let factor = f64::from_bits(DAMAGE_MULTIPLIER.load(Ordering::Acquire)) as f32;
+    if factor == 1.0 {
+        return;
+    }
+    unsafe {
+        std::ptr::write(address, value * factor);
+    }
+    DAMAGE_HITS.fetch_add(1, Ordering::Relaxed);
 }

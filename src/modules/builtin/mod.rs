@@ -1,5 +1,7 @@
 pub mod damage;
+pub mod force_bullet;
 pub mod frame;
+pub mod infinite_ammo;
 pub mod inspector;
 pub mod keepalive;
 pub mod nocd;
@@ -15,5 +17,7 @@ pub fn harnesses() -> Vec<Harness> {
         keepalive::harness(),
         damage::harness(),
         nocd::harness(),
+        force_bullet::harness(),
+        infinite_ammo::harness(),
     ]
 }
